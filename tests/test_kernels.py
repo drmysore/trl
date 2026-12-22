@@ -582,6 +582,34 @@ class TestChunkedLogProbFunction:
         torch.testing.assert_close(grad_hidden_chunked, hidden.grad, atol=1e-4, rtol=1e-4)
         torch.testing.assert_close(grad_weight_chunked, weight.grad, atol=1e-4, rtol=1e-4)
 
+    @pytest.mark.parametrize("offset", [0.0, 1e6, -1e6, 1e8])
+    @pytest.mark.parametrize("distribution", ["uniform", "sharp_late_max"])
+    def test_entropy_shift_invariance(self, offset, distribution):
+        """Entropy must remain invariant under large common logit offsets across multiple vocab chunks."""
+        vocab = 16
+        chunk_size = 5
+        hidden = torch.ones(2, 4, device=torch_device)
+        weight = torch.zeros(vocab, 4, device=torch_device)
+        bias = torch.full((vocab,), offset, device=torch_device)
+        if distribution == "sharp_late_max":
+            # Place the maximum in a later chunk so online rescaling updates the running maximum.
+            bias[-1] = offset + 10.0
+        bias.requires_grad_()
+        labels = torch.zeros(2, dtype=torch.long, device=torch_device)
+
+        _, entropy, *_ = ChunkedLogProbFunction.apply(
+            hidden, weight, bias, labels, 1.0, chunk_size, None, 1.0, ("entropy",)
+        )
+        entropy.sum().backward()
+
+        z_ref = (hidden.detach() @ weight.detach().T + bias.detach()).double()
+        log_p_ref = z_ref.log_softmax(dim=-1)
+        entropy_ref = -(log_p_ref.exp() * log_p_ref).sum(dim=-1)
+        grad_ref = (-(log_p_ref.exp() * (log_p_ref + entropy_ref.unsqueeze(-1)))).sum(dim=0)
+
+        torch.testing.assert_close(entropy.double(), entropy_ref, atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(bias.grad.double(), grad_ref, atol=1e-5, rtol=1e-5)
+
     @pytest.mark.parametrize("temperature", [1.0, 0.7])
     def test_backward_combined(self, temperature):
         """Backprop through `logprobs` and `entropy` together, to catch the gradients overwriting each other

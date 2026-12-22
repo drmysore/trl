@@ -177,6 +177,10 @@ def _forward_kernel(
         new_m = tl.maximum(m, tl.max(z, axis=0))
         rescale = tl.exp(m - new_m)
         e = tl.where(mask, tl.exp(z - new_m), 0.0)
+        if HAS_ENTROPY:
+            # Center around the running maximum to avoid catastrophic cancellation in `log_z - E[z]`.
+            shift = tl.where(m == -float("inf"), 0.0, m - new_m)
+            xs = (xs + s * shift) * rescale + tl.sum(e * tl.where(mask, z - new_m, 0.0), axis=0)
         s = s * rescale + tl.sum(e, axis=0)
         other_e = tl.where(offsets != local, e, 0.0)
         os = os * rescale + tl.sum(other_e, axis=0)
@@ -203,8 +207,6 @@ def _forward_kernel(
             so += tl.sum(tl.where((sm < tile_max) & (offsets == tile_argmax), 0.0, se), 0)
             si = tl.where(sm < tile_max, vocab_start + tile_argmax, si)
             sm = new_sm
-        if HAS_ENTROPY:
-            xs = xs * rescale + tl.sum(e * tl.where(mask, z, 0.0), axis=0)
         if HAS_LOG_SUM_SQ_PROBS:
             sq = sq * rescale * rescale + tl.sum(e * e, axis=0)
         m = new_m
@@ -238,7 +240,9 @@ def _backward_kernel(
     mm_ptr,
     mm_stride,
     targets_ptr,
+    running_max_ptr,
     log_z_ptr,
+    support_max_ptr,
     support_log_z_ptr,
     logprobs_ptr,
     entropy_ptr,
@@ -278,7 +282,7 @@ def _backward_kernel(
         z = softcap * t * inv_t
     else:
         z = y * inv_t
-    log_p = z - tl.load(log_z_ptr + row)
+    log_p = (z - tl.load(running_max_ptr + row)) - tl.load(log_z_ptr + row)
     p = tl.exp(log_p)
 
     grad = tl.zeros((BLOCK_SIZE,), tl.float32)
@@ -288,7 +292,9 @@ def _backward_kernel(
         is_target = (offsets + vocab_start) == tl.load(targets_ptr + row)
         if HAS_SUPPORT:
             in_support = tl.load(support_mask_ptr + row * support_mask_stride + offsets, mask=mask, other=0) > 0
-            q = tl.where(in_support, tl.exp(z - tl.load(support_log_z_ptr + row)), 0.0)
+            q = tl.where(
+                in_support, tl.exp((z - tl.load(support_max_ptr + row)) - tl.load(support_log_z_ptr + row)), 0.0
+            )
         else:
             q = p
         target_grad = -libdevice.expm1(tl.load(logprobs_ptr + row))
@@ -368,6 +374,10 @@ def _forward_tile(
     new_m = torch.maximum(running_max, z.amax(-1))
     rescale = torch.exp(running_max - new_m)
     e = torch.exp(z - new_m.unsqueeze(-1))
+    if HAS_ENTROPY:
+        # Center around the running maximum to avoid catastrophic cancellation in `log_z - E[z]`.
+        shift = torch.where(torch.isfinite(running_max), running_max - new_m, 0.0)
+        x_sum_exp.add_(sum_exp * shift).mul_(rescale).add_((e * (z - new_m.unsqueeze(-1))).sum(-1))
     sum_exp.mul_(rescale).add_(e.sum(-1))
     is_target = torch.arange(n_cols, device=z.device) == local.unsqueeze(-1)
     other_e = e.masked_fill(is_target, 0.0)
@@ -399,8 +409,6 @@ def _forward_tile(
         score_sum.mul_(rescale_score).add_(torch.where(new_max, rescale_score, 0.0)).add_(se.sum(-1))
         score_argmax.copy_(torch.where(new_max, vocab_start + tile_argmax, score_argmax))
         score_max.copy_(new_sm)
-    if HAS_ENTROPY:
-        x_sum_exp.mul_(rescale).add_((e * z).sum(-1))
     if HAS_LOG_SUM_SQ_PROBS:
         sq_sum_exp.mul_(rescale * rescale).add_((e * e).sum(-1))
     running_max.copy_(new_m)
@@ -413,7 +421,9 @@ def _backward_tile(
     tile,
     tile_stride,
     targets,
+    running_max,
     log_z,
+    support_max,
     support_log_z,
     logprobs,
     entropy,
@@ -445,14 +455,20 @@ def _backward_tile(
         z = softcap * t * inv_t
     else:
         z = y * inv_t
-    log_p = z - log_z.unsqueeze(-1)
+    log_p = (z - running_max.unsqueeze(-1)) - log_z.unsqueeze(-1)
     p = torch.exp(log_p)
 
     grad = torch.zeros_like(z)
     if HAS_LOGPROB_GRAD:
         # d(log p_target) / dz_j = 1[j = target] - p_j, with p the softmax over the support when one is given
         is_target = torch.arange(vocab_start, vocab_start + n_cols, device=z.device) == targets.unsqueeze(-1)
-        q = torch.where(support_mask > 0, torch.exp(z - support_log_z.unsqueeze(-1)), 0.0) if HAS_SUPPORT else p
+        q = (
+            torch.where(
+                support_mask > 0, torch.exp((z - support_max.unsqueeze(-1)) - support_log_z.unsqueeze(-1)), 0.0
+            )
+            if HAS_SUPPORT
+            else p
+        )
         target_grad = -torch.expm1(logprobs.unsqueeze(-1))
         grad += grad_logprobs.unsqueeze(-1) * torch.where(is_target, target_grad, -q)
     if HAS_SCORE_GRAD:
@@ -605,8 +621,8 @@ class ChunkedLogProbFunction(torch.autograd.Function):
                         **kernel_args,
                     )
 
-        log_z = running_max + torch.log(sum_exp)
-        support_log_z = log_z if support_ids is None else support_max + torch.log(support_sum_exp)
+        log_z = torch.log(sum_exp)
+        support_log_z = log_z if support_ids is None else torch.log(support_sum_exp)
         # Exclude the target before summing: log1p preserves its loss even when its probability rounds to one.
         others = other_sum_exp if support_ids is None else support_other_sum_exp
         others_max = running_max if support_ids is None else support_max
@@ -628,7 +644,9 @@ class ChunkedLogProbFunction(torch.autograd.Function):
             weight,
             bias,
             targets,
+            running_max,
             log_z,
+            support_max,
             support_log_z,
             logprobs.clone(),
             log_z if entropy is None else entropy,
@@ -656,7 +674,9 @@ class ChunkedLogProbFunction(torch.autograd.Function):
             weight,
             bias,
             targets,
+            running_max,
             log_z,
+            support_max,
             support_log_z,
             logprobs,
             entropy,
@@ -726,7 +746,9 @@ class ChunkedLogProbFunction(torch.autograd.Function):
                         tile,
                         tile.stride(0),
                         targets[token_start:token_end],
+                        running_max[token_start:token_end],
                         log_z[token_start:token_end],
+                        support_max[token_start:token_end],
                         support_log_z[token_start:token_end],
                         logprobs[token_start:token_end],
                         entropy[token_start:token_end],
